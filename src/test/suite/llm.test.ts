@@ -29,7 +29,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { OpenAiProvider } from '../../llm/providers/openai';
 import { GeminiProvider } from '../../llm/providers/gemini';
 import { OllamaProvider } from '../../llm/providers/ollama';
-import { AnthropicProvider, isFallbackRejection } from '../../llm/providers/anthropic';
+import { AnthropicProvider, isFallbackRejection, toLlmError } from '../../llm/providers/anthropic';
 import {
     ClaudeCodeProvider, buildChatArgs, buildChildEnv, interpretChatOutput, redactStrings,
     renderPrompt, resolveClaudeBinary,
@@ -754,5 +754,58 @@ suite('Anthropic fallback', () => {
         assert.strictEqual(calls, 1);
         assert.strictEqual(isFallbackRejection(new Error('fallbacks')), false);
         assert.strictEqual(isFallbackRejection(rejection()), true);
+    });
+
+    test('an org not enrolled in the fallback beta counts as a fallback rejection; other betas do not', () => {
+        const notEnrolled = (beta: string): Error => {
+            const message = `The ${beta} beta is not enabled for this organization.`;
+            return Anthropic.APIError.generate(
+                400, { error: { type: 'invalid_request_error', message, details: { error_code: 'organization_not_enrolled_in_beta' } } },
+                message, new Headers(),
+            );
+        };
+        assert.strictEqual(isFallbackRejection(notEnrolled('server-side-fallback-2026-07-01')), true);
+        assert.strictEqual(isFallbackRejection(notEnrolled('context-1m-2025-08-07')), false);
+    });
+});
+
+// ─── Anthropic error translation ────────────────────────────────
+
+suite('Anthropic error translation', () => {
+    const apiError = (status: number, message = 'nope'): Error =>
+        Anthropic.APIError.generate(status, { error: { type: 'error', message } }, message, new Headers());
+
+    const nameOf = async (thrown: unknown): Promise<string> => {
+        const provider = new AnthropicProvider({ apiKey: 'k', model: 'claude-test-errors', defaultMaxTokens: 10 });
+        (provider as unknown as { send: () => Promise<string> }).send = async () => { throw thrown; };
+        try {
+            await provider.chat({ messages: [user('hi')] });
+        } catch (err) {
+            return err instanceof Error ? err.name : String(err);
+        }
+        return 'resolved';
+    };
+
+    test('status codes map to the errors the pipeline defers on', async () => {
+        assert.strictEqual(await nameOf(apiError(401)), 'LlmUnavailableError');
+        assert.strictEqual(await nameOf(apiError(403)), 'LlmUnavailableError');
+        assert.strictEqual(await nameOf(apiError(402)), 'LlmUsageLimitError');
+        assert.strictEqual(await nameOf(apiError(429)), 'LlmUsageLimitError');
+        assert.strictEqual(await nameOf(apiError(529)), 'LlmUnavailableError');
+    });
+
+    test('cancellation becomes AbortedError', async () => {
+        assert.strictEqual(await nameOf(new Anthropic.APIUserAbortError()), 'AbortedError');
+    });
+
+    test('other errors pass through unchanged', async () => {
+        assert.strictEqual(await nameOf(apiError(500)), 'InternalServerError');
+        const plain = new Error('boom');
+        assert.strictEqual(toLlmError(plain, 'x'), plain);
+    });
+
+    test('the API message is kept', () => {
+        const mapped = toLlmError(apiError(429, 'Your credit balance is too low'), 'anthropic (m)');
+        assert.match((mapped as Error).message, /credit balance is too low/);
     });
 });
