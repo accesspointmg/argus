@@ -25,7 +25,8 @@
 
 import Anthropic from '@anthropic-ai/sdk';
 import type { ChatRequest, EffortLevel, LlmProvider, ModelInfo, ProviderId } from '../types';
-import { LlmRefusalError } from '../types';
+import { LlmRefusalError, LlmUnavailableError, LlmUsageLimitError } from '../types';
+import { AbortedError } from '../../util/abort';
 import { formatContext } from './http';
 
 /**
@@ -51,7 +52,45 @@ const fallbackUnsupported = new Set<string>();
 
 /** A 400 caused by the fallback parameter or its beta header, not by the request itself. */
 export function isFallbackRejection(err: unknown): boolean {
-    return err instanceof Anthropic.BadRequestError && /fallback/i.test(err.message);
+    if (!(err instanceof Anthropic.BadRequestError)) { return false; }
+    // An org without the beta gets a typed code whose message names the beta;
+    // other rejections (an unsupported model, say) only say so in the message.
+    if (err.errorCode === 'organization_not_enrolled_in_beta') { return err.message.includes(FALLBACK_BETA); }
+    return /fallback/i.test(err.message);
+}
+
+/**
+ * Translate an SDK error into the Argus error a caller branches on.
+ *
+ * The pipeline and agents decide by error name whether to defer an item to a
+ * later cycle, report it as stopped, or mark it failed. Raw SDK errors match
+ * none of those names, so without this a spent quota or a revoked key would
+ * fail each item (or quietly degrade it to a heuristic) instead of deferring.
+ *
+ * The SDK has already retried 429s and 5xxs by the time an error gets here,
+ * so what reaches this point is persistent for now.
+ */
+export function toLlmError(err: unknown, label: string): unknown {
+    if (err instanceof Anthropic.APIUserAbortError) {
+        return new AbortedError('Anthropic request cancelled');
+    }
+    if (!(err instanceof Anthropic.APIError)) { return err; }
+
+    const detail = err.apiMessage ?? err.message;
+    if (err instanceof Anthropic.AuthenticationError) {
+        return new LlmUnavailableError(`${label} rejected the API key (401): ${detail}`);
+    }
+    if (err instanceof Anthropic.PermissionDeniedError) {
+        // The key works but may not use this model or feature: a setup problem, not a per-item one.
+        return new LlmUnavailableError(`${label} refused the request (403): ${detail}`);
+    }
+    if (err instanceof Anthropic.RateLimitError || err instanceof Anthropic.PaymentRequiredError) {
+        return new LlmUsageLimitError(`${label} usage limit reached (${err.status}): ${detail}`);
+    }
+    if (err instanceof Anthropic.OverloadedError) {
+        return new LlmUnavailableError(`${label} is overloaded (529); will retry on a later cycle.`);
+    }
+    return err;
 }
 
 /** The parts of a (beta or GA) Message this provider reads. */
@@ -129,6 +168,8 @@ export class AnthropicProvider implements LlmProvider {
                 }
             }
             return await this.send(request, false, controller.signal);
+        } catch (err) {
+            throw toLlmError(err, this.label);
         } finally {
             subscription?.dispose();
         }
